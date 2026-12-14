@@ -1,561 +1,195 @@
+Skip to main content
+Conversation Log
+ถ้าเรา เพิ่ม ให้สามารถ พิมบอกไป อย่างเช่น  ค่าข้าว 50 และ ส่งเสียงไป ให้แยกข้อมูลออกมาให้ได้หรือไม่ 
+
+ทำได้ครับ และไม่ต้องต่อ API แปลงเสียงแยกด้วย เพราะโมเดล Gemini ที่ใช้อยู่รองรับทั้ง รูปภาพ, เสียงพูด (Voice audio/ogg ของ Telegram) และข้อความ ในตัวอยู่แล้ว และยังบันทึกลง 9 คอลัมน์เดิม จึงใช้งานกับหน้าเว็บ Dashboard ได้ทันทีโดยไม่ต้องแก้หน้าเว็บครับ
+
+สิ่งที่ระบบจะทำเพิ่มเมื่อส่ง "ข้อความ" หรือ "เสียง"
+พิมพ์ข้อความ เช่น "ค่าข้าว 50", "เติมน้ำมัน 900 KBank" → Gemini จะดึงยอดเงิน, หมวดหมู่, ธนาคาร (ถ้าไม่ระบุจะใส่เป็น เงินสด / ไม่ระบุ) และใช้วันที่/เวลาปัจจุบันในไทยให้อัตโนมัติ (ถ้าพิมพ์ทักทายทั่วไปที่ไม่ใช่รายจ่าย ระบบจะไม่บันทึกให้)
+ส่งเสียงพูด (Voice Note) → ดึงไฟล์เสียงจาก Telegram ส่งให้ Gemini ถอดความและแยกข้อมูลเป็น JSON เหมือนสลิปทุกประการ
+ยืนยันหมวดหมู่ → ส่งข้อความสรุปพร้อมปุ่มกดเลือกหมวดหมู่ใน Telegram เหมือนตอนส่งสลิป และใช้ระบบ กันซ้ำ เดียวกันได้ครับ
+โค้ดสำหรับอัปเดตใน Google Apps Script
+
+1. ใน doPost(e) — แทนที่ช่วงตรวจจับไฟล์รูปภาพ (ตั้งแต่ let fileId = null; จนถึง sendCategoryPicker(...)) ด้วยโค้ดนี้:
+
+js
+    let inputPayload = null;
+    if (message.photo && message.photo.length > 0) {
+      const fileId = message.photo[message.photo.length - 1].file_id;
+      const blob = getTelegramFileBlob(fileId);
+      inputPayload = { type: "image", blob, mimeType: blob.getContentType(), caption: message.caption || "" };
+    } else if (message.document && message.document.mime_type && message.document.mime_type.startsWith("image/")) {
+      const blob = getTelegramFileBlob(message.document.file_id);
+      inputPayload = { type: "image", blob, mimeType: message.document.mime_type, caption: message.caption || "" };
+    } else if (message.voice) {
+      const blob = getTelegramFileBlob(message.voice.file_id);
+      inputPayload = { type: "audio", blob, mimeType: message.voice.mime_type || "audio/ogg", caption: message.caption || "" };
+    } else if (message.audio) {
+      const blob = getTelegramFileBlob(message.audio.file_id);
+      inputPayload = { type: "audio", blob, mimeType: message.audio.mime_type || "audio/mpeg", caption: message.caption || "" };
+    } else if (message.text) {
+      const txt = message.text.trim();
+      if (txt.startsWith("/")) {
+        sendTelegramMessage(chatId, "📸 ส่งรูปสลิป 🎙️ ส่งเสียง หรือ ✍️ พิมพ์รายจ่าย (เช่น 'ค่าข้าว 50') เข้ามาได้เลยครับ");
+        return ContentService.createTextOutput("OK");
+      }
+      inputPayload = { type: "text", text: txt };
+    }
+    if (!inputPayload) {
+      sendTelegramMessage(chatId, "📸 ส่งรูปสลิป 🎙️ ส่งเสียง หรือ ✍️ พิมพ์รายจ่าย (เช่น 'ค่าข้าว 50') เข้ามาได้เลยครับ");
+      return ContentService.createTextOutput("OK");
+    }
+    const slipData = extractExpenseWithGemini(inputPayload);
+    if (!slipData.is_expense) {
+      sendTelegramMessage(chatId, "⚠️ ไม่พบข้อมูลรายจ่ายในข้อความ/ไฟล์นี้ ลองส่งสลิปหรือพิมพ์เช่น 'ค่าข้าว 50' นะครับ");
+      return ContentService.createTextOutput("OK");
+    }
+    const saveResult = saveToSheet(slipData, senderName);
+    if (saveResult.duplicate) {
+      sendTelegramMessage(
+        chatId,
+        `⚠️ รายการนี้เคยบันทึกไปแล้วครับ (แถวที่ ${saveResult.rowNum})\n📅 ${slipData.date} (${slipData.time}) • 💰 ${Number(slipData.amount).toLocaleString()} บาท`
+      );
+      return ContentService.createTextOutput("OK");
+    }
+    const rowNum = saveResult.rowNum;
+    const replyText = [
+      "📝 บันทึกเบื้องต้นแล้ว (เลือกหมวดหมู่ด้านล่างได้เลย)",
+      `👤 ผู้ส่ง: ${senderName}`,
+      `📅 วันที่: ${slipData.date} (${slipData.time})`,
+      `🏦 ช่องทาง/ธนาคาร: ${slipData.bank}`,
+      `🏪 รายการ/ผู้รับ: ${slipData.recipient}`,
+      `💰 ยอดเงิน: ${Number(slipData.amount).toLocaleString()} บาท`,
+      `🏷️ หมวดหมู่เบื้องต้น: ${slipData.category}`,
+      slipData.note ? `📌 หมายเหตุ: ${slipData.note}` : ""
+    ].filter(Boolean).join("\n");
+    sendCategoryPicker(chatId, replyText, rowNum);
+
+2. แทนที่ฟังก์ชัน extractSlipWithGemini เดิมด้วย extractExpenseWithGemini:
+
+js
+function extractExpenseWithGemini(input) {
+  const now = new Date();
+  const todayStr = Utilities.formatDate(now, "Asia/Bangkok", "yyyy-MM-dd");
+  const nowTimeStr = Utilities.formatDate(now, "Asia/Bangkok", "HH:mm");
+  const extraContext = input.type === "text"
+    ? `ข้อความจากผู้ใช้: "${input.text}"`
+    : `คำอธิบายเพิ่มเติมจากผู้ใช้: "${input.caption || ""}"`;
+  const prompt = `คุณคือผู้ช่วยบันทึกรายจ่ายของประเทศไทย
+วันและเวลาปัจจุบันในไทยคือ: ${todayStr} เวลา ${nowTimeStr}
+จงวิเคราะห์ข้อมูลที่ได้รับ (อาจเป็นรูปสลิป/ใบเสร็จ, เสียงพูดภาษาไทย, หรือข้อความสั้นๆ เช่น "ค่าข้าว 50") แล้วตอบกลับเป็น JSON ตามโครงสร้างต่อไปนี้เท่านั้น:
+{
+  "is_expense": true หรือ false (true หากเป็นสลิป/ใบเสร็จ หรือเป็นการแจ้งรายจ่ายที่มีจำนวนเงิน, false หากเป็นรูปอื่นหรือข้อความพูดคุยทั่วไป),
+  "date": "YYYY-MM-DD" (แปลง พ.ศ. เป็น ค.ศ. เสมอ; หากเป็นข้อความ/เสียงที่ไม่ได้ระบุวันที่ ให้ใช้วันที่ปัจจุบันคือ ${todayStr}),
+  "time": "HH:mm" (เวลา 24 ชม.; หากไม่ได้ระบุเวลา ให้ใช้เวลาปัจจุบันคือ ${nowTimeStr}),
+  "bank": "ชื่อธนาคาร/ช่องทาง เช่น KBank, SCB, TrueMoney หรือ 'เงินสด / ไม่ระบุ' หากไม่ได้ระบุ",
+  "recipient": "ชื่อผู้รับเงิน ชื่อร้านค้า หรือชื่อรายการสั้นๆ (เช่น ค่าข้าว, กาแฟ)",
+  "amount": ตัวเลขทศนิยม (ห้ามใส่ลูกน้ำหรือคำว่าบาท),
+  "category": "เลือก 1 หมวดหมู่ที่เหมาะสมที่สุดจาก: อาหารและเครื่องดื่ม, เดินทาง, ช้อปปิ้ง, บิลและสาธารณูปโภค, โอนให้บุคคล, สุขภาพ, อื่นๆ",
+  "note": "รายละเอียดเพิ่มเติมหรือข้อความที่ถอดได้"
+}
+${extraContext}`;
+  const parts = [{ text: prompt }];
+  if (input.blob) {
+    let mimeType = input.mimeType;
+    if (!mimeType || mimeType === "application/octet-stream") {
+      mimeType = input.type === "audio" ? "audio/ogg" : "image/jpeg";
+    }
+    parts.push({
+      inline_data: {
+        mime_type: mimeType,
+        data: Utilities.base64Encode(input.blob.getBytes())
+      }
+    });
+  }
+  const payload = {
+    contents: [{ parts }],
+    generationConfig: {
+      responseMimeType: "application/json",
+      temperature: 0.1
+    }
+  };
+  const modelsToTry = [GEMINI_MODEL, "gemini-3.6-flash", "gemini-3.8-flash"];
+  let lastError = "";
+  for (let i = 0; i < modelsToTry.length; i++) {
+    const model = modelsToTry[i];
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_API_KEY}`;
+    const response = UrlFetchApp.fetch(url, {
+      method: "post",
+      contentType: "application/json",
+      payload: JSON.stringify(payload),
+      muteHttpExceptions: true
+    });
+    const result = JSON.parse(response.getContentText());
+    if (!result.error && result.candidates && result.candidates[0]) {
+      return JSON.parse(result.candidates[0].content.parts[0].text);
+    }
+    lastError = result.error ? result.error.message : "ไม่ได้รับคำตอบจากโมเดล";
+    if (i < modelsToTry.length - 1) Utilities.sleep(1500);
+  }
+  throw new Error(lastError);
+}
+
+(หมายเหตุ: ถ้าใน handleCallbackQuery เดิมมี .replace("📝 อ่านสลิปแล้ว...", ...) อยู่ สามารถแก้เป็น .replace(/📝 (อ่านสลิปแล้ว|บันทึกเบื้องต้นแล้ว) \(เลือกหมวดหมู่ด้านล่างได้เลย\)/, "✅ บันทึกและยืนยันหมวดหมู่เรียบร้อย") เพื่อให้ข้อความอัปเดตสวยงามตอนกดปุ่มครับ)
+
+วางโค้ดเสร็จแล้วอย่าลืมกด Manage deployments → รูปดินสอ → เวอร์ชันใหม่ (New version) → Deploy แล้วลองพิมพ์ "ค่าข้าว 50" หรือกดอัดเสียงใน Telegram ทดสอบได้เลยครับ!
+
+ในช่องหมายเหตุ นะ มาจากไหน 
+
+ช่อง หมายเหตุ (note) จะถูกดึงมาจากแหล่งที่มาตามรูปแบบที่ส่งเข้ามาครับ:
+
+ส่งรูปสลิป:
+บันทึกช่วยจำบนสลิป ที่ผู้โอนพิมพ์ไว้ในแอปธนาคาร (เช่น ใน Sheet แถว 5–9 ของคุณที่ขึ้นว่า "แพกุ้ง", "พิซซ่า", "ของแมว")
+Caption ที่พิมพ์แนบมากับรูป ในแชท Telegram ตอนกดส่งรูป
+พิมพ์ข้อความ (Text):
+รายละเอียดเพิ่มเติมจากข้อความที่คุณพิมพ์ เช่น พิมพ์ "ค่าข้าว 50 กินกับเพื่อน" → ช่องหมายเหตุอาจเก็บ "กินกับเพื่อน" หรือข้อความที่พิมพ์มา
+ส่งเสียงพูด (Voice):
+ข้อความที่ Gemini ถอดเสียงพูดออกมาได้ (หรือรายละเอียดเพิ่มเติมจากคำพูด) เพื่อให้ย้อนกลับมาดูได้ว่าเสียงที่ส่งไปพูดว่าอะไร
+
+(หากอยากให้ช่องหมายเหตุแสดงแบบเจาะจง เช่น อยากให้ใส่คำพูดที่ถอดเสียงทั้งหมดเสมอ หรือถ้าเป็นสลิปที่ไม่มีบันทึกช่วยจำให้เว้นว่างไว้ สามารถปรับคำอธิบายตรงบรรทัด "note": "..." ใน Prompt ของ extractExpenseWithGemini ได้เลยครับ)
+
+ขอไฟล์ HTMLหน่อย และ แก้ให้เพิ่มโหมดมืดลงไปด้วย 
+
+เพิ่ม โหมดมืด (Dark Mode) ให้เรียบร้อยแล้วครับ!
+
+ไฟล์ HTML ล่าสุด
+ไฟล์สำหรับนำไปอัปโหลดขึ้น Cloudflare Pages: index.html
+ตัวอย่างแบบโต้ตอบในแชท: Artifact slip_tracker_dashboard.html
+สิ่งที่เพิ่มเข้ามา
+ปุ่มสลับโหมดมืด/สว่าง (ไอคอนพระอาทิตย์ / พระจันทร์) ที่แถบด้านบนขวา
+จำค่าธีมอัตโนมัติ ด้วย localStorage (และอิงตามธีมของระบบเครื่องอัตโนมัติในครั้งแรก)
+ปรับสีกราฟ Chart.js ตามธีม ทั้งสีตัวอักษรแกน X/Y, เส้น Grid และขอบกราฟโดนัทให้ดูสบายตาในโหมดมืดครับ
 <!DOCTYPE html>
 <html lang="th">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-<title>บันทึกรายรับรายจ่าย</title>
-
-<style>
- :root{--bg:#7a8293;--card:#1a1d24;--card-hover:#22262f;--line:#2a2f3a;--text:#e5e7eb;--text-dim:#9ca3af;--text-faint:#6b7280;--accent:#3b82f6;--in:#34d399;--out:#f87171;}
- input, select, textarea{
-  width:100%;
-  box-sizing:border-box;
-  padding:11px 13px;
-  font-size:15px;
-  font-family:inherit;
-  color:#111827;
-  background:#fff;
-  border:1px solid #d1d5db;
-  border-radius:10px;
-  outline:none;
-  transition:border-color .15s, box-shadow .15s;
-}
-
-input:focus, select:focus, textarea:focus{
-  border-color:#3b82f6;
-  box-shadow:0 0 0 3px rgba(59,130,246,.15);
-}
-
-input::placeholder, textarea::placeholder{
-  color:#9ca3af;
-}
-
-textarea{
-  min-height:70px;
-  resize:vertical;
-  line-height:1.45;
-}
- .note{
-  font-size:13px;
-  color:#6b7280;
-  margin-top:3px;
-  line-height:1.35;
-  word-break:break-word;
-}
-
-
-
- .inp {
-  width: 100%;
-  padding: 12px 14px;
-  border: 1px solid #e2e8f0;
-  border-radius: 12px;
-  font-size: 15px;
-  font-family: inherit;
-  outline: none;
-  box-sizing: border-box;
-  margin-top: 12px;
-  margin-bottom: 10px;
-}
-.inp:focus { border-color: #2563eb; }
-textarea.inp { resize: vertical; }
-
-.itemNote {
-  font-size: 12px;
-  color: #64748b;
-  margin-top: 2px;
-  word-break: break-word;
-}
-  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-  body {
-    font-family: -apple-system, "Segoe UI", "Noto Sans Thai", sans-serif;
-    max-width: 440px; margin: 0 auto; padding: 32px 16px 40px;
-    background: var(--bg); color: var(--text);
-  }
-  h1 { font-size: 20px; text-align: center; margin: 4px 0 14px; }
-
-  /* สรุปยอด */
-  .summary { background: #1e293b; color: #fff; border-radius: 16px; padding: 20px; text-align: center; }
-  .summary .label { font-size: 13px; opacity: .7; }
-  .balance { font-size: 34px; font-weight: 800; margin: 4px 0 12px; }
-  .sub { display: flex; justify-content: space-around; font-size: 14px; }
-  .sub b { display: block; font-size: 17px; margin-top: 2px; }
-  .in b { color: #4ade80; }
-  .out b { color: #f87171; }
- 
-
-  /* แท็บ */
-  .tabs { display: flex; gap: 8px; margin: 16px 0 12px; }
-  .tabs button {
-    flex: 1; padding: 13px; border: none; border-radius: 12px;
-    background: #e2e8f0; color: #475569; font-size: 15px;
-    font-weight: 600; cursor: pointer; transition: .15s;
-  }
-  .tabs button.on { background: #334155; color: #fff; }
-  .tabs button.on.income { background: #16a34a; }
-
-  /* หมวดหมู่ */
-  .cats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-  .cats button {
-    padding: 15px 4px; border: 1.5px solid #e2e8f0; border-radius: 14px;
-    background: #cfc8c8; font-size: 13px; cursor: pointer; transition: .15s;
-  }
-  .cats button.on { background: #2563eb; color: #fff; border-color: #2563eb; }
-
-  /* ช่องตัวเลข */
-  .amount {
-    text-align: right; font-size: 38px; font-weight: 800; letter-spacing: 1px;
-    margin: 14px 0 10px; padding: 12px 18px; background: #fff; border-radius: 14px;
-  }
-  .amount.zero { color: #cbd5e1; }
-  .amount span { font-size: 20px; color: #94a3b8; margin-left: 6px; }
-
-  /* ปุ่มกด */
-  .pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-  .pad button {
-    padding: 18px; font-size: 22px; font-weight: 600; border: none;
-    border-radius: 14px; background: #cfc8c8; cursor: pointer;
-    box-shadow: 0 1px 2px rgba(0,0,0,.06);
-  }
-  .pad button:active { background: #dbeafe; transform: scale(.96); }
-  .pad .fn { color: #64748b; font-size: 19px; }
-
-    .upload-actions {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 10px;
-      margin-top: 2px;
-    }
-
-    .upload-btn {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 7px;
-      min-height: 48px;
-      padding: 11px 10px;
-      border: 1px solid #cbd5e1;
-      border-radius: 12px;
-      background: #f8fafc;
-      color: #334155;
-      font-size: 14px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background .15s, border-color .15s, transform .15s;
-    }
-
-    .upload-btn:first-of-type {
-      border-color: #93c5fd;
-      background: #eff6ff;
-      color: #1d4ed8;
-    }
-
-    .upload-btn:hover { background: #e0f2fe; border-color: #60a5fa; }
-    .upload-btn:active { transform: scale(.97); }
-
-  .save {
-    width: 100%; padding: 17px; margin-top: 12px; border: none; border-radius: 14px;
-    background: #16a34a; color: #ffffff; font-size: 20px; font-weight: 700; cursor: pointer;
-  }
-  .save:disabled { background: #cbd5e1; cursor: not-allowed; }
-
-  #msg { text-align: center; min-height: 20px; font-size: 14px; margin: 10px 0 0; }
-  #msg.err { color: #dc2626; }
-  #msg.ok  { color: #16a34a; }
-
-  /* รายการ */
-  .listHead { display: grid; grid-template-columns: 2fr 1fr 1fr auto; align-items: center; gap: 1px; margin: 10px 0 1px; }
-  .listHead h2 { font-size: 16px; margin: 0; }
-  .listHead select { width: auto; justify-self: end; padding: 7px 10px; border-radius: 9px; border: 1px solid #cbd5e1; background: #fff; font-size: 13px; }
-  /* filepath: c:\Users\adokmai.KUL-DC\OneDrive - DPDHL\Documents\GitHub\myapp\index.html */
-  .week-filter {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    justify-content: flex-end;
-  }
-
-  .week-filter button {
-    width: 28px;
-    height: 28px;
-    border: 0;
-    border-radius: 7px;
-    background: #e2e8f0;
-    font-size: 20px;
-    cursor: pointer;
-  }
-
-  .week-filter span {
-    min-width: 75px;
-    text-align: center;
-    font-size: 13px;
-  }
-  ul { list-style: none; padding: 0; margin: 0; }
-  li {
-    display: flex; align-items: center; gap: 10px;
-    background: #fff; padding: 13px 14px; border-radius: 12px; margin-bottom: 8px;
-  }
-  li .cat { flex: 1; font-size: 15px; }
-  li .date { display: block; font-size: 11px; color: #94a3b8; margin-top: 2px; }
-  li .amt { font-weight: 700; font-size: 15px; }
-  li .amt.in { color: #16a34a; }
-  li .amt.out { color: #dc2626; }
-  li .del { border: none; background: none; color: #cbd5e1; font-size: 19px; cursor: pointer; padding: 0 2px; }
-  li .del:active { color: #dc2626; }
-  .empty { text-align: center; color: #94a3b8; padding: 26px 0; font-size: 14px; }
-  #lightbox{
-  position:fixed; inset:0;
-  background:rgba(0,0,0,.88);
-  display:none;
-  align-items:center; justify-content:center;
-  z-index:9999;
-  padding:20px;
-  cursor:zoom-out;
-}
-#lightbox.show{ display:flex; }
-#lightboxImg{
-  max-width:100%; max-height:100%;
-  border-radius:10px;
-  object-fit:contain;
-  animation:pop .18s ease;
-}
-@keyframes pop{ from{ transform:scale(.92); opacity:0 } to{ transform:scale(1); opacity:1 } }
-
-.thumb{
-  display:block;
-  width:52px; height:52px;
-  object-fit:cover;
-  border-radius:8px;
-  margin-top:6px;
-  border:1px solid var(--line);
-  cursor:zoom-in;
-  transition:transform .12s;
-}
-.thumb:active{ transform:scale(.94); }
-</style>
-</head>
-<body>
-
-<h1>💸 บันทึกรายรับรายจ่าย</h1>
-
-
-
-<div class="tabs">
-  <button id="tabOut" class="on">− รายจ่าย</button>
-  <button id="tabIn">+ รายรับ</button>
-</div>
-
-<div class="cats" id="cats"></div>
-
-<div class="amount zero" id="amount">0<span>฿</span></div>
-<div class="pad" id="pad"></div>
-<div>
-<input type="text" id="note" class="inp" placeholder="โน้ต / รายละเอียด (ไม่บังคับ)" maxlength="120" autocomplete="off"/>
-</div>
-<div class="upload-actions">
-<input type="file" id="photo"    accept="image/*" hidden>
-<input type="file" id="photoCam" accept="image/*" capture="environment" hidden>
-
-<button class="upload-btn" type="button" onclick="$('photo').click()">🖼️ เลือกสลิป</button>
-
-<button class="upload-btn" type="button" onclick="$('photoCam').click()">📷 ถ่ายภาพ</button>
-</div>
-<button class="save" id="saveBtn" disabled>บันทึก</button>
-<p id="msg"></p>
-
-<div class="listHead">
-  <h2>รายการล่าสุด</h2>
-
-  <a href="dashboard.html" class="navLink" title="ดูสรุปภาพรวม">📊</a>
-  <a href="want.html" class="navLink" title="รายการสิ่งที่อยากได้">✍</a>
-
-<div class="week-filter"><button id="prevWeek">‹</button>
-  <span id="weekLabel">อาทิตย์นี้</span>
-  <button id="nextWeek">›</button>
-</div>
-  
-</div>
- <div class="summary">
-  <div class="label">คงเหลือ</div>
-  <div class="balance" id="balance">0 ฿</div>
-  <div class="sub">
-    <div class="in">รายรับ<b id="sumIn">0</b></div>
-    <div class="out">รายจ่าย<b id="sumOut">0</b></div>
-  </div>
-  <div id="lightbox"><img id="lightboxImg" alt=""></div>
-  <div class="image-preview">
-  <img id="previewImage" alt="ตัวอย่างภาพ" hidden>
-  <span id="previewText">ยังไม่มีภาพ</span>
-</div>
-</div>
-<ul id="list"></ul>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script>
-/* ═══ 1. ตั้งค่า — แก้ 2 บรรทัดนี้ ═══ */
-const SUPABASE_URL = "https://onjvnijtotxnnecxfgvk.supabase.co";
-const SUPABASE_KEY = "sb_publishable_QihvN4zm6Fwq-lso7UZH7g_fqgXnLnt";
-
-const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
-
-/* ═══ 2. หมวดหมู่ — แก้เพิ่มลบได้ตามใจ ═══ */
-const CATS = {
-  expense: ["🍜 อาหาร", "🚗 เดินทาง", "🛒 ของใช้", "🏠 ที่พัก", "🎮 บันเทิง", "💊 สุขภาพ", "📱 บิล", "🎓 การศึกษา", "📦 อื่นๆ"],
-  income:  ["💰 เงินเดือน", "🎁 โบนัส", "💵 ขายของ", "📈 ลงทุน", "🤝 รับโอน", "📦 อื่นๆ"]
-};
-
-/* ═══ 3. สถานะ ═══ */
-let type = "expense", cat = null, digits = "", cache = [], weekOffset = 0;
-const $ = id => document.getElementById(id);
-const money = n => Number(n).toLocaleString("th-TH", { maximumFractionDigits: 2 });
-const esc = s => String(s).replace(/[&<>"']/g, c => ({   // ← เพิ่มตรงนี้
-  "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
-}[c]));
-
-/* ═══ 4. แท็บ ═══ */
-$("tabOut").onclick = () => setType("expense");
-$("tabIn").onclick  = () => setType("income");
-
-function setType(t) {
-  type = t; cat = null;
-  $("tabOut").className = t === "expense" ? "on" : "";
-  $("tabIn").className  = t === "income"  ? "on income" : "";
-  renderCats();
-  checkReady();
-}
-
-/* ═══ 5. ปุ่มหมวดหมู่ ═══ */
-function renderCats() {
-  const box = $("cats");
-  box.innerHTML = "";
-  CATS[type].forEach(c => {
-    const b = document.createElement("button");
-    b.textContent = c;
-    b.onclick = () => {
-      cat = c;
-      [...box.children].forEach(x => x.classList.remove("on"));
-      b.classList.add("on");
-      checkReady();
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Slip Tracker Dashboard — สรุปรายจ่ายจากสลิป</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['"Noto Sans Thai"', 'system-ui', 'sans-serif'],
+          },
+        },
+      },
     };
-    box.appendChild(b);
-  });
-}
-
-/* ═══ 6. ปุ่มตัวเลข ═══ */
-["1","2","3","4","5","6","7","8","9",".","0","⌫"].forEach(k => {
-  const b = document.createElement("button");
-  b.textContent = k;
-  if (k === "C" || k === "⌫") b.className = "fn";
-  b.onclick = () => {
-    if (k === "⌫") digits = digits.slice(0, -1);
-    else if (k === ".") {
-      if (!digits.includes(".")) digits = digits === "" ? "0." : digits + ".";}
-    else {
-      const [i, f] = digits.split(".");
-      if (f !== undefined && f.length >= 2) return;      // ทศนิยมได้ 2 ตำแหน่ง
-      if (i.length >= 9 && f === undefined) return;      // จำกัดหลักจำนวนเต็ม
-      digits = digits === "0" ? k : digits + k;          // กัน 01, 007
+  </script>
+  <style>
+    body {
+      font-family: 'Noto Sans Thai', system-ui, -apple-system, sans-serif;
+      background-color: #f8fafc;
+      color: #0f172a;
+      transition: background-color 0.2s ease, color 0.2s ease;
     }
-    if (k === "⌫") {
-  let t;
-  b.onpointerdown = () => t = setTimeout(() => {
-    digits = ""; renderAmount(); checkReady();
-  }, 500);
-  b.onpointerup = b.onpointerleave = () => clearTimeout(t);
-}
-
-    renderAmount();
-    checkReady();
-  };
-  $("pad").appendChild(b);
-});
-
-const fmtInput = d => {
-
-  if (!d) return "0";
-
-  const [i, f] = d.split(".");
-
-  const head = Number(i || 0).toLocaleString("th-TH");
-
-  return d.includes(".") ? head + "." + (f || "") : head;
-
-};
-function renderAmount() {
-  const el = $("amount");
-  el.innerHTML = fmtInput(digits) + "<span>฿</span>";
-  el.classList.toggle("zero", !digits);
-}
-
-function checkReady() {
-  $("saveBtn").disabled = !(cat && Number(digits) > 0);
-}
-
-function say(text, ok = true) {
-  const m = $("msg");
-  m.textContent = text;
-  m.className = ok ? "ok" : "err";
-  if (ok) setTimeout(() => { m.textContent = ""; }, 1800);
-}
-
-/* ═══ 7. บันทึก ═══ */
-$("saveBtn").onclick = async () => {
-  $("saveBtn").disabled = true;
- const note = $("note").value.trim(); 
- let imageUrl = null;
-
-const file = $("photo").files[0] || $("photoCam").files[0];
-
-
-
-if (file) {
-
-  const ext  = file.name.split(".").pop();
-
-  const path = `${Date.now()}.${ext}`;
-
-
-  const { error: upErr } = await db.storage
-
-    .from("receipts")
-
-    .upload(path, file);
-
-
-  if (upErr) { say("❌ อัปโหลดภาพไม่สำเร็จ"); $("saveBtn").disabled = false; return; }
-
-
-  imageUrl = db.storage.from("receipts").getPublicUrl(path).data.publicUrl;
-
-}
-
-  const { error } = await db.from("records").insert([
-    { type, category: cat, amount: Number(digits), note: note || null, image_url: imageUrl }
-  ]);
-
-  if (error) { say("❌ " + error.message, false); checkReady(); return; }
-
-  say(`✅ บันทึก ${cat} ${money(digits)} ฿ แล้ว`);
-  digits = ""; cat = null; $("note").value = "";
-  $("photo").value = ""; $("photoCam").value = "";
-
-  renderAmount(); renderCats(); checkReady();
-  loadRecords();
-};
-
-/* ═══ 8. ลบ ═══ */
-async function delRecord(id, name) {
-  if (!confirm(`ลบรายการ ${name} ?`)) return;
-  const { error } = await db.from("records").delete().eq("id", id);
-  if (error) return say("❌ " + error.message, false);
-  say("🗑 ลบแล้ว");
-  loadRecords();
-}
-
-/* ═══ 9. ดึงข้อมูล ═══ */
-async function loadRecords() {
-  const { data, error } = await db
-    .from("records").select("*")
-    .order("created_at", { ascending: false });
-
-  if (error) return say("❌ โหลดข้อมูลไม่สำเร็จ: " + error.message, false);
-  cache = data || [];
-  render();
-}
-
-$("prevWeek").onclick = () => {
-  weekOffset--;
-  render();
-};
-
-$("nextWeek").onclick = () => {
-  if (weekOffset < 0) {
-    weekOffset++;
-    render();
-  }
-};
-
-// filepath: c:\Users\adokmai.KUL-DC\OneDrive - DPDHL\Documents\GitHub\myapp\index.html
-function render() {
-  const now = new Date();
-
-  const weekStart = new Date(now);
-  weekStart.setHours(0, 0, 0, 0);
-  weekStart.setDate(
-    weekStart.getDate() - weekStart.getDay() + weekOffset * 7
-  );
-
-  const weekEnd = new Date(weekStart);
-  weekEnd.setDate(weekEnd.getDate() + 7);
-
-  $("weekLabel").textContent =
-    weekOffset === 0
-      ? "อาทิตย์นี้"
-      : weekOffset === -1
-        ? "อาทิตย์ที่แล้ว"
-        : `${Math.abs(weekOffset)} อาทิตย์ก่อน`;
-
-  const rows = cache.filter(r => {
-    const d = new Date(r.created_at);
-    return d >= weekStart && d < weekEnd;
-  });
-
-  let inSum = 0, outSum = 0;
-  const ul = $("list");
-  ul.innerHTML = "";
-  if (!rows.length) {
-    ul.innerHTML = '<li class="empty">ยังไม่มีรายการ — เริ่มบันทึกได้เลย</li>';
-  }
-
-  rows.forEach(r => {
-    const amt = Number(r.amount);
-    const note = r.note                                  // ← ย้ายมาตรงนี้
-    const img = r.image_url
-  ? `<img class="thumb" src="${r.image_url}" data-full="${r.image_url}" alt="">`
-  : "";
-    const isIn = r.type === "income";
-    isIn ? inSum += amt : outSum += amt;
-
-    const d = new Date(r.created_at);
-    const when = d.toLocaleDateString("th-TH", { day: "numeric", month: "short" })
-               + " " + d.toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" });
-
-    const li = document.createElement("li");
-    li.innerHTML = `
-      <div class="cat">${r.category}<span class="date">${when}</span>${note}${img}</div>
-      <div class="amt ${isIn ? "in" : "out"}">${isIn ? "+" : "−"}${money(amt)}</div>`;
-
-    const del = document.createElement("button");
-    del.className = "del";
-    del.textContent = "✕";
-    del.onclick = () => delRecord(r.id, r.category);
-    li.appendChild(del);
-    ul.appendChild(li);
-  });
-
-  $("sumIn").textContent   = money(inSum);
-  $("sumOut").textContent  = money(outSum);
-  $("balance").textContent = money(inSum - outSum) + " ฿";
-}
-
-$("list").addEventListener("click", e => {
-  const t = e.target.closest(".thumb");
-  if (!t) return;
-  $("lightboxImg").src = t.dataset.full;
-  $("lightbox").classList.add("show");
-});
-
-$("lightbox").onclick = () => {
-  $("lightbox").classList.remove("show");
-  $("lightboxImg").src = "";
-};
-
-document.addEventListener("keydown", e => {
-  if (e.key === "Escape") $("lightbox").classList.remove("show");
-});
-/* ═══ 10. เริ่มทำงาน ═══ */
-setType("expense");
-renderAmount();
-loadRecords();
-</script>
-</body>
-</html>
+    .glass-card {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+Antigravity
