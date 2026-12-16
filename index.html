@@ -1,164 +1,3 @@
-Skip to main content
-Conversation Log
-ถ้าเรา เพิ่ม ให้สามารถ พิมบอกไป อย่างเช่น  ค่าข้าว 50 และ ส่งเสียงไป ให้แยกข้อมูลออกมาให้ได้หรือไม่ 
-
-ทำได้ครับ และไม่ต้องต่อ API แปลงเสียงแยกด้วย เพราะโมเดล Gemini ที่ใช้อยู่รองรับทั้ง รูปภาพ, เสียงพูด (Voice audio/ogg ของ Telegram) และข้อความ ในตัวอยู่แล้ว และยังบันทึกลง 9 คอลัมน์เดิม จึงใช้งานกับหน้าเว็บ Dashboard ได้ทันทีโดยไม่ต้องแก้หน้าเว็บครับ
-
-สิ่งที่ระบบจะทำเพิ่มเมื่อส่ง "ข้อความ" หรือ "เสียง"
-พิมพ์ข้อความ เช่น "ค่าข้าว 50", "เติมน้ำมัน 900 KBank" → Gemini จะดึงยอดเงิน, หมวดหมู่, ธนาคาร (ถ้าไม่ระบุจะใส่เป็น เงินสด / ไม่ระบุ) และใช้วันที่/เวลาปัจจุบันในไทยให้อัตโนมัติ (ถ้าพิมพ์ทักทายทั่วไปที่ไม่ใช่รายจ่าย ระบบจะไม่บันทึกให้)
-ส่งเสียงพูด (Voice Note) → ดึงไฟล์เสียงจาก Telegram ส่งให้ Gemini ถอดความและแยกข้อมูลเป็น JSON เหมือนสลิปทุกประการ
-ยืนยันหมวดหมู่ → ส่งข้อความสรุปพร้อมปุ่มกดเลือกหมวดหมู่ใน Telegram เหมือนตอนส่งสลิป และใช้ระบบ กันซ้ำ เดียวกันได้ครับ
-โค้ดสำหรับอัปเดตใน Google Apps Script
-
-1. ใน doPost(e) — แทนที่ช่วงตรวจจับไฟล์รูปภาพ (ตั้งแต่ let fileId = null; จนถึง sendCategoryPicker(...)) ด้วยโค้ดนี้:
-
-js
-    let inputPayload = null;
-    if (message.photo && message.photo.length > 0) {
-      const fileId = message.photo[message.photo.length - 1].file_id;
-      const blob = getTelegramFileBlob(fileId);
-      inputPayload = { type: "image", blob, mimeType: blob.getContentType(), caption: message.caption || "" };
-    } else if (message.document && message.document.mime_type && message.document.mime_type.startsWith("image/")) {
-      const blob = getTelegramFileBlob(message.document.file_id);
-      inputPayload = { type: "image", blob, mimeType: message.document.mime_type, caption: message.caption || "" };
-    } else if (message.voice) {
-      const blob = getTelegramFileBlob(message.voice.file_id);
-      inputPayload = { type: "audio", blob, mimeType: message.voice.mime_type || "audio/ogg", caption: message.caption || "" };
-    } else if (message.audio) {
-      const blob = getTelegramFileBlob(message.audio.file_id);
-      inputPayload = { type: "audio", blob, mimeType: message.audio.mime_type || "audio/mpeg", caption: message.caption || "" };
-    } else if (message.text) {
-      const txt = message.text.trim();
-      if (txt.startsWith("/")) {
-        sendTelegramMessage(chatId, "📸 ส่งรูปสลิป 🎙️ ส่งเสียง หรือ ✍️ พิมพ์รายจ่าย (เช่น 'ค่าข้าว 50') เข้ามาได้เลยครับ");
-        return ContentService.createTextOutput("OK");
-      }
-      inputPayload = { type: "text", text: txt };
-    }
-    if (!inputPayload) {
-      sendTelegramMessage(chatId, "📸 ส่งรูปสลิป 🎙️ ส่งเสียง หรือ ✍️ พิมพ์รายจ่าย (เช่น 'ค่าข้าว 50') เข้ามาได้เลยครับ");
-      return ContentService.createTextOutput("OK");
-    }
-    const slipData = extractExpenseWithGemini(inputPayload);
-    if (!slipData.is_expense) {
-      sendTelegramMessage(chatId, "⚠️ ไม่พบข้อมูลรายจ่ายในข้อความ/ไฟล์นี้ ลองส่งสลิปหรือพิมพ์เช่น 'ค่าข้าว 50' นะครับ");
-      return ContentService.createTextOutput("OK");
-    }
-    const saveResult = saveToSheet(slipData, senderName);
-    if (saveResult.duplicate) {
-      sendTelegramMessage(
-        chatId,
-        `⚠️ รายการนี้เคยบันทึกไปแล้วครับ (แถวที่ ${saveResult.rowNum})\n📅 ${slipData.date} (${slipData.time}) • 💰 ${Number(slipData.amount).toLocaleString()} บาท`
-      );
-      return ContentService.createTextOutput("OK");
-    }
-    const rowNum = saveResult.rowNum;
-    const replyText = [
-      "📝 บันทึกเบื้องต้นแล้ว (เลือกหมวดหมู่ด้านล่างได้เลย)",
-      `👤 ผู้ส่ง: ${senderName}`,
-      `📅 วันที่: ${slipData.date} (${slipData.time})`,
-      `🏦 ช่องทาง/ธนาคาร: ${slipData.bank}`,
-      `🏪 รายการ/ผู้รับ: ${slipData.recipient}`,
-      `💰 ยอดเงิน: ${Number(slipData.amount).toLocaleString()} บาท`,
-      `🏷️ หมวดหมู่เบื้องต้น: ${slipData.category}`,
-      slipData.note ? `📌 หมายเหตุ: ${slipData.note}` : ""
-    ].filter(Boolean).join("\n");
-    sendCategoryPicker(chatId, replyText, rowNum);
-
-2. แทนที่ฟังก์ชัน extractSlipWithGemini เดิมด้วย extractExpenseWithGemini:
-
-js
-function extractExpenseWithGemini(input) {
-  const now = new Date();
-  const todayStr = Utilities.formatDate(now, "Asia/Bangkok", "yyyy-MM-dd");
-  const nowTimeStr = Utilities.formatDate(now, "Asia/Bangkok", "HH:mm");
-  const extraContext = input.type === "text"
-    ? `ข้อความจากผู้ใช้: "${input.text}"`
-    : `คำอธิบายเพิ่มเติมจากผู้ใช้: "${input.caption || ""}"`;
-  const prompt = `คุณคือผู้ช่วยบันทึกรายจ่ายของประเทศไทย
-วันและเวลาปัจจุบันในไทยคือ: ${todayStr} เวลา ${nowTimeStr}
-จงวิเคราะห์ข้อมูลที่ได้รับ (อาจเป็นรูปสลิป/ใบเสร็จ, เสียงพูดภาษาไทย, หรือข้อความสั้นๆ เช่น "ค่าข้าว 50") แล้วตอบกลับเป็น JSON ตามโครงสร้างต่อไปนี้เท่านั้น:
-{
-  "is_expense": true หรือ false (true หากเป็นสลิป/ใบเสร็จ หรือเป็นการแจ้งรายจ่ายที่มีจำนวนเงิน, false หากเป็นรูปอื่นหรือข้อความพูดคุยทั่วไป),
-  "date": "YYYY-MM-DD" (แปลง พ.ศ. เป็น ค.ศ. เสมอ; หากเป็นข้อความ/เสียงที่ไม่ได้ระบุวันที่ ให้ใช้วันที่ปัจจุบันคือ ${todayStr}),
-  "time": "HH:mm" (เวลา 24 ชม.; หากไม่ได้ระบุเวลา ให้ใช้เวลาปัจจุบันคือ ${nowTimeStr}),
-  "bank": "ชื่อธนาคาร/ช่องทาง เช่น KBank, SCB, TrueMoney หรือ 'เงินสด / ไม่ระบุ' หากไม่ได้ระบุ",
-  "recipient": "ชื่อผู้รับเงิน ชื่อร้านค้า หรือชื่อรายการสั้นๆ (เช่น ค่าข้าว, กาแฟ)",
-  "amount": ตัวเลขทศนิยม (ห้ามใส่ลูกน้ำหรือคำว่าบาท),
-  "category": "เลือก 1 หมวดหมู่ที่เหมาะสมที่สุดจาก: อาหารและเครื่องดื่ม, เดินทาง, ช้อปปิ้ง, บิลและสาธารณูปโภค, โอนให้บุคคล, สุขภาพ, อื่นๆ",
-  "note": "รายละเอียดเพิ่มเติมหรือข้อความที่ถอดได้"
-}
-${extraContext}`;
-  const parts = [{ text: prompt }];
-  if (input.blob) {
-    let mimeType = input.mimeType;
-    if (!mimeType || mimeType === "application/octet-stream") {
-      mimeType = input.type === "audio" ? "audio/ogg" : "image/jpeg";
-    }
-    parts.push({
-      inline_data: {
-        mime_type: mimeType,
-        data: Utilities.base64Encode(input.blob.getBytes())
-      }
-    });
-  }
-  const payload = {
-    contents: [{ parts }],
-    generationConfig: {
-      responseMimeType: "application/json",
-      temperature: 0.1
-    }
-  };
-  const modelsToTry = [GEMINI_MODEL, "gemini-3.6-flash", "gemini-3.8-flash"];
-  let lastError = "";
-  for (let i = 0; i < modelsToTry.length; i++) {
-    const model = modelsToTry[i];
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_API_KEY}`;
-    const response = UrlFetchApp.fetch(url, {
-      method: "post",
-      contentType: "application/json",
-      payload: JSON.stringify(payload),
-      muteHttpExceptions: true
-    });
-    const result = JSON.parse(response.getContentText());
-    if (!result.error && result.candidates && result.candidates[0]) {
-      return JSON.parse(result.candidates[0].content.parts[0].text);
-    }
-    lastError = result.error ? result.error.message : "ไม่ได้รับคำตอบจากโมเดล";
-    if (i < modelsToTry.length - 1) Utilities.sleep(1500);
-  }
-  throw new Error(lastError);
-}
-
-(หมายเหตุ: ถ้าใน handleCallbackQuery เดิมมี .replace("📝 อ่านสลิปแล้ว...", ...) อยู่ สามารถแก้เป็น .replace(/📝 (อ่านสลิปแล้ว|บันทึกเบื้องต้นแล้ว) \(เลือกหมวดหมู่ด้านล่างได้เลย\)/, "✅ บันทึกและยืนยันหมวดหมู่เรียบร้อย") เพื่อให้ข้อความอัปเดตสวยงามตอนกดปุ่มครับ)
-
-วางโค้ดเสร็จแล้วอย่าลืมกด Manage deployments → รูปดินสอ → เวอร์ชันใหม่ (New version) → Deploy แล้วลองพิมพ์ "ค่าข้าว 50" หรือกดอัดเสียงใน Telegram ทดสอบได้เลยครับ!
-
-ในช่องหมายเหตุ นะ มาจากไหน 
-
-ช่อง หมายเหตุ (note) จะถูกดึงมาจากแหล่งที่มาตามรูปแบบที่ส่งเข้ามาครับ:
-
-ส่งรูปสลิป:
-บันทึกช่วยจำบนสลิป ที่ผู้โอนพิมพ์ไว้ในแอปธนาคาร (เช่น ใน Sheet แถว 5–9 ของคุณที่ขึ้นว่า "แพกุ้ง", "พิซซ่า", "ของแมว")
-Caption ที่พิมพ์แนบมากับรูป ในแชท Telegram ตอนกดส่งรูป
-พิมพ์ข้อความ (Text):
-รายละเอียดเพิ่มเติมจากข้อความที่คุณพิมพ์ เช่น พิมพ์ "ค่าข้าว 50 กินกับเพื่อน" → ช่องหมายเหตุอาจเก็บ "กินกับเพื่อน" หรือข้อความที่พิมพ์มา
-ส่งเสียงพูด (Voice):
-ข้อความที่ Gemini ถอดเสียงพูดออกมาได้ (หรือรายละเอียดเพิ่มเติมจากคำพูด) เพื่อให้ย้อนกลับมาดูได้ว่าเสียงที่ส่งไปพูดว่าอะไร
-
-(หากอยากให้ช่องหมายเหตุแสดงแบบเจาะจง เช่น อยากให้ใส่คำพูดที่ถอดเสียงทั้งหมดเสมอ หรือถ้าเป็นสลิปที่ไม่มีบันทึกช่วยจำให้เว้นว่างไว้ สามารถปรับคำอธิบายตรงบรรทัด "note": "..." ใน Prompt ของ extractExpenseWithGemini ได้เลยครับ)
-
-ขอไฟล์ HTMLหน่อย และ แก้ให้เพิ่มโหมดมืดลงไปด้วย 
-
-เพิ่ม โหมดมืด (Dark Mode) ให้เรียบร้อยแล้วครับ!
-
-ไฟล์ HTML ล่าสุด
-ไฟล์สำหรับนำไปอัปโหลดขึ้น Cloudflare Pages: index.html
-ตัวอย่างแบบโต้ตอบในแชท: Artifact slip_tracker_dashboard.html
-สิ่งที่เพิ่มเข้ามา
-ปุ่มสลับโหมดมืด/สว่าง (ไอคอนพระอาทิตย์ / พระจันทร์) ที่แถบด้านบนขวา
-จำค่าธีมอัตโนมัติ ด้วย localStorage (และอิงตามธีมของระบบเครื่องอัตโนมัติในครั้งแรก)
-ปรับสีกราฟ Chart.js ตามธีม ทั้งสีตัวอักษรแกน X/Y, เส้น Grid และขอบกราฟโดนัทให้ดูสบายตาในโหมดมืดครับ
 <!DOCTYPE html>
 <html lang="th">
 <head>
@@ -192,4 +31,1047 @@ Caption ที่พิมพ์แนบมากับรูป ในแช�
     .glass-card {
       background: #ffffff;
       border: 1px solid #e2e8f0;
-Antigravity
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Dark Mode Overrides */
+    html.dark body {
+      background-color: #020617;
+      color: #f1f5f9;
+    }
+    html.dark .glass-card {
+      background: #0f172a;
+      border-color: #1e293b;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+    }
+    html.dark header {
+      background-color: rgba(15, 23, 42, 0.9);
+      border-color: #1e293b;
+    }
+    html.dark .bg-white { background-color: #0f172a !important; }
+    html.dark .bg-slate-50 { background-color: #1e293b !important; }
+    html.dark .bg-slate-100 { background-color: #1e293b !important; }
+    html.dark .hover\:bg-slate-50:hover,
+    html.dark .hover\:bg-slate-50\/80:hover { background-color: rgba(30, 41, 59, 0.65) !important; }
+    html.dark .hover\:bg-slate-100:hover,
+    html.dark .hover\:bg-slate-200:hover { background-color: #334155 !important; }
+    html.dark .text-slate-900 { color: #f8fafc !important; }
+    html.dark .text-slate-700 { color: #e2e8f0 !important; }
+    html.dark .text-slate-600 { color: #cbd5e1 !important; }
+    html.dark .text-slate-500 { color: #94a3b8 !important; }
+    html.dark .border-slate-200,
+    html.dark .border-slate-300 { border-color: #334155 !important; }
+    html.dark .divide-slate-100 > :not([hidden]) ~ :not([hidden]) { border-color: #1e293b !important; }
+    html.dark input,
+    html.dark select {
+      background-color: #1e293b !important;
+      border-color: #334155 !important;
+      color: #f8fafc !important;
+    }
+    html.dark code {
+      background-color: #1e293b !important;
+      color: #e2e8f0 !important;
+    }
+  </style>
+</head>
+<body class="min-h-screen antialiased">
+
+  <!-- Top Navbar -->
+  <header class="sticky top-0 z-30 bg-white/90 backdrop-blur border-b border-slate-200">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+      <div class="flex items-center gap-3 min-w-0">
+        <div class="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-sm">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M9 14l6-6m-5.5.5h.01m4.99 5h.01M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16l3.5-2 3.5 2 3.5-2 3.5 2z" />
+          </svg>
+        </div>
+        <div class="min-w-0">
+          <h1 class="text-base sm:text-lg font-bold text-slate-900 truncate">Slip Tracker Dashboard</h1>
+          <p class="text-xs text-slate-500 truncate" id="connectionStatusText">โหมดข้อมูลตัวอย่าง (Demo)</p>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2 shrink-0">
+        <button id="themeToggleBtn" onclick="toggleDarkMode()" class="inline-flex items-center justify-center w-9 h-9 rounded-lg text-slate-700 bg-slate-100 hover:bg-slate-200 transition" title="สลับโหมดมืด/สว่าง">
+          <svg id="sunIcon" class="hidden w-4 h-4 text-amber-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z" />
+          </svg>
+          <svg id="moonIcon" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
+          </svg>
+        </button>
+
+        <button id="refreshBtn" onclick="fetchSheetData()" class="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 transition">
+          <svg id="refreshIcon" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+          </svg>
+          <span>รีเฟรช</span>
+        </button>
+
+        <button onclick="exportCSV()" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 transition">
+          <svg class="w-4 h-4 text-emerald-600" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+          </svg>
+          <span class="hidden sm:inline">Export CSV</span>
+        </button>
+
+        <button onclick="openConnectModal()" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-medium text-white bg-emerald-600 hover:bg-emerald-700 transition shadow-sm">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1" />
+          </svg>
+          <span>เชื่อมต่อ Sheet</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+
+    <!-- Error / Info Banner -->
+    <div id="alertBanner" class="hidden rounded-xl p-4 border text-sm flex items-center justify-between gap-3">
+      <div class="flex items-center gap-2.5">
+        <span id="alertIcon"></span>
+        <span id="alertMessage"></span>
+      </div>
+      <button onclick="hideAlert()" class="text-xs font-medium underline shrink-0">ปิด</button>
+    </div>
+
+    <!-- Sender Filter Pills + Month/Category Filters -->
+    <section class="glass-card rounded-2xl p-4 sm:p-5 space-y-4">
+      <div class="flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <!-- Sender Filter (ปาล์ม / แฟน / ทั้งหมด) -->
+        <div class="space-y-1.5">
+          <label class="text-xs font-semibold uppercase tracking-wider text-slate-500">ผู้ส่งสลิป (Sender)</label>
+          <div id="senderPills" class="flex flex-wrap gap-2">
+            <!-- Dynamically populated -->
+          </div>
+        </div>
+
+        <!-- Month, Category & Search -->
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 flex-1 md:max-w-2xl">
+          <div>
+            <label for="monthFilter" class="block text-xs font-medium text-slate-500 mb-1">เดือน</label>
+            <select id="monthFilter" onchange="applyFilters()" class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500">
+              <option value="ALL">ทุกเดือน</option>
+            </select>
+          </div>
+          <div>
+            <label for="categoryFilter" class="block text-xs font-medium text-slate-500 mb-1">หมวดหมู่</label>
+            <select id="categoryFilter" onchange="applyFilters()" class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500">
+              <option value="ALL">ทุกหมวดหมู่</option>
+            </select>
+          </div>
+          <div>
+            <label for="searchInput" class="block text-xs font-medium text-slate-500 mb-1">ค้นหา</label>
+            <input id="searchInput" type="text" oninput="applyFilters()" placeholder="ร้านค้า, ธนาคาร, หมายเหตุ..." class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500" />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- KPI Cards -->
+    <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div class="glass-card rounded-2xl p-5">
+        <div class="flex items-center justify-between">
+          <span class="text-sm font-medium text-slate-500">ยอดใช้จ่ายรวม</span>
+          <span class="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center text-sm font-bold">฿</span>
+        </div>
+        <p id="kpiTotal" class="mt-2 text-2xl sm:text-3xl font-bold text-slate-900 tabular-nums">฿0.00</p>
+        <p id="kpiPeriodLabel" class="mt-1 text-xs text-slate-400">ตามตัวกรองที่เลือก</p>
+      </div>
+
+      <div class="glass-card rounded-2xl p-5">
+        <div class="flex items-center justify-between">
+          <span class="text-sm font-medium text-slate-500">จำนวนรายการ</span>
+          <span class="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
+            </svg>
+          </span>
+        </div>
+        <p id="kpiCount" class="mt-2 text-2xl sm:text-3xl font-bold text-slate-900 tabular-nums">0</p>
+        <p id="kpiAvg" class="mt-1 text-xs text-slate-500 tabular-nums">เฉลี่ย ฿0.00 / รายการ</p>
+      </div>
+
+      <div class="glass-card rounded-2xl p-5">
+        <div class="flex items-center justify-between">
+          <span class="text-sm font-medium text-slate-500">หมวดหมู่สูงสุด</span>
+          <span class="w-8 h-8 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M7 7h.01M7 3h5c.512 0 1.024.195 1.414.586l7 7a2 2 0 010 2.828l-7 7a2 2 0 01-2.828 0l-7-7A1.994 1.994 0 013 12V7a4 4 0 014-4z" />
+            </svg>
+          </span>
+        </div>
+        <p id="kpiTopCategory" class="mt-2 text-xl font-bold text-slate-900 truncate">-</p>
+        <p id="kpiTopCategoryAmt" class="mt-1 text-xs text-slate-500 tabular-nums">฿0.00</p>
+      </div>
+
+      <!-- Sender Comparison Card -->
+      <div class="glass-card rounded-2xl p-5">
+        <div class="flex items-center justify-between">
+          <span class="text-sm font-medium text-slate-500">สัดส่วนตามผู้ส่ง</span>
+          <span class="w-8 h-8 rounded-lg bg-purple-50 text-purple-600 flex items-center justify-center">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z" />
+            </svg>
+          </span>
+        </div>
+        <div id="senderSplitBar" class="mt-3 h-2.5 w-full rounded-full bg-slate-100 overflow-hidden flex"></div>
+        <div id="senderSplitLegend" class="mt-2.5 space-y-1 text-xs text-slate-600">
+          <!-- Populated dynamically -->
+        </div>
+      </div>
+    </section>
+
+    <!-- Charts Section -->
+    <section class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <!-- Daily Spending Chart -->
+      <div class="glass-card rounded-2xl p-5 lg:col-span-2">
+        <div class="flex items-center justify-between mb-4">
+          <div>
+            <h2 class="text-base font-bold text-slate-900">ยอดใช้จ่ายรายวัน</h2>
+            <p class="text-xs text-slate-500">แยกสีตามผู้ส่งเมื่อเลือก "ทั้งหมด"</p>
+          </div>
+        </div>
+        <div class="relative h-72">
+          <canvas id="dailyChart"></canvas>
+        </div>
+      </div>
+
+      <!-- Category Doughnut Chart -->
+      <div class="glass-card rounded-2xl p-5">
+        <div class="mb-4">
+          <h2 class="text-base font-bold text-slate-900">สัดส่วนตามหมวดหมู่</h2>
+          <p class="text-xs text-slate-500">7 หมวดหมู่หลักจาก Google Sheets</p>
+        </div>
+        <div class="relative h-56 flex items-center justify-center">
+          <canvas id="categoryChart"></canvas>
+        </div>
+        <div id="categoryBreakdown" class="mt-4 space-y-1.5 max-h-40 overflow-y-auto pr-1 text-xs"></div>
+      </div>
+    </section>
+
+    <!-- Transactions Table -->
+    <section class="glass-card rounded-2xl overflow-hidden">
+      <div class="p-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div>
+          <h2 class="text-base font-bold text-slate-900">รายการใช้จ่ายทั้งหมด</h2>
+          <p class="text-xs text-slate-500">แสดง <span id="tableCount" class="font-semibold text-slate-700">0</span> รายการ (เรียงจากล่าสุด)</p>
+        </div>
+        <div class="text-xs text-slate-400">
+          แก้ไขหรือลบรายการแล้วจะอัปเดตลง Google Sheets ทันที (เมื่อเชื่อมต่อ Sheet แล้ว)
+        </div>
+      </div>
+
+      <div class="overflow-x-auto">
+        <table class="w-full text-left border-collapse">
+          <thead>
+            <tr class="bg-slate-50 text-slate-500 text-xs uppercase tracking-wider border-b border-slate-200">
+              <th class="py-3 px-4 font-semibold">วันที่ / เวลา</th>
+              <th class="py-3 px-4 font-semibold">ผู้ส่ง</th>
+              <th class="py-3 px-4 font-semibold">ผู้รับ / ร้านค้า</th>
+              <th class="py-3 px-4 font-semibold">ธนาคาร</th>
+              <th class="py-3 px-4 font-semibold">หมวดหมู่</th>
+              <th class="py-3 px-4 font-semibold">หมายเหตุ</th>
+              <th class="py-3 px-4 font-semibold text-right">ยอดเงิน</th>
+              <th class="py-3 px-4 font-semibold text-center">จัดการ</th>
+            </tr>
+          </thead>
+          <tbody id="txTableBody" class="divide-y divide-slate-100 text-sm">
+            <!-- Rows populated by JS -->
+          </tbody>
+        </table>
+      </div>
+      <div id="emptyState" class="hidden py-12 text-center text-slate-400 text-sm">
+        ไม่พบรายการที่ตรงกับเงื่อนไขที่เลือก
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Edit Expense Modal -->
+  <div id="editModal" class="hidden fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl max-w-lg w-full p-6 shadow-xl space-y-4">
+      <div class="flex items-center justify-between">
+        <h3 class="text-lg font-bold text-slate-900">แก้ไขรายการใช้จ่าย</h3>
+        <button onclick="closeEditModal()" class="text-slate-400 hover:text-slate-600">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+
+      <input type="hidden" id="editId" />
+      <div class="grid grid-cols-2 gap-3">
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">วันที่</label>
+          <input id="editDate" type="date" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500" />
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">เวลา</label>
+          <input id="editTime" type="time" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500" />
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">ผู้ส่ง</label>
+          <input id="editSender" type="text" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500" />
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">ธนาคาร</label>
+          <input id="editBank" type="text" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500" />
+        </div>
+        <div class="col-span-2">
+          <label class="block text-xs font-semibold text-slate-700 mb-1">ผู้รับ / ร้านค้า</label>
+          <input id="editRecipient" type="text" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500" />
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">ยอดเงิน (บาท)</label>
+          <input id="editAmount" type="number" step="0.01" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500" />
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">หมวดหมู่</label>
+          <select id="editCategory" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500">
+            <!-- Populated by JS -->
+          </select>
+        </div>
+        <div class="col-span-2">
+          <label class="block text-xs font-semibold text-slate-700 mb-1">หมายเหตุ</label>
+          <input id="editNote" type="text" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500" />
+        </div>
+      </div>
+
+      <div class="flex items-center justify-end gap-2 pt-2">
+        <button onclick="closeEditModal()" class="px-4 py-2 rounded-lg text-sm font-medium text-slate-600 hover:bg-slate-100 transition">ยกเลิก</button>
+        <button id="saveEditBtn" onclick="saveEdit()" class="px-4 py-2 rounded-lg text-sm font-medium text-white bg-emerald-600 hover:bg-emerald-700 transition">บันทึกการแก้ไข</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Connect Google Sheet Modal -->
+  <div id="connectModal" class="hidden fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl max-w-lg w-full p-6 shadow-xl space-y-4">
+      <div class="flex items-center justify-between">
+        <h3 class="text-lg font-bold text-slate-900">เชื่อมต่อ Google Sheets (Apps Script)</h3>
+        <button onclick="closeConnectModal()" class="text-slate-400 hover:text-slate-600">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+
+      <p class="text-xs text-slate-500 leading-relaxed">
+        วาง Web App URL (<code class="bg-slate-100 px-1 py-0.5 rounded">/exec</code>) และรหัสลับ <code class="bg-slate-100 px-1 py-0.5 rounded">DASHBOARD_KEY</code> ที่ตั้งไว้ใน Google Apps Script ข้อมูลจะถูกบันทึกไว้ในเบราว์เซอร์ของคุณเท่านั้น
+      </p>
+
+      <div class="space-y-3">
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">Apps Script Web App URL</label>
+          <input id="gasUrlInput" type="url" placeholder="https://script.google.com/macros/s/.../exec" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500" />
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">DASHBOARD_KEY</label>
+          <input id="dashboardKeyInput" type="password" placeholder="รหัสลับสำหรับดึงข้อมูล" class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500" />
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
+        <button onclick="loadDemoMode()" class="px-3 py-2 rounded-lg text-xs font-medium text-slate-600 bg-slate-100 hover:bg-slate-200 transition">
+          ใช้ข้อมูลตัวอย่าง (Demo)
+        </button>
+        <div class="flex items-center gap-2">
+          <button onclick="closeConnectModal()" class="px-4 py-2 rounded-lg text-sm font-medium text-slate-600 hover:bg-slate-100 transition">ยกเลิก</button>
+          <button onclick="saveAndConnect()" class="px-4 py-2 rounded-lg text-sm font-medium text-white bg-emerald-600 hover:bg-emerald-700 transition">บันทึกและดึงข้อมูล</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const CATEGORIES = [
+      "อาหารและเครื่องดื่ม",
+      "เดินทาง",
+      "ช้อปปิ้ง",
+      "บิลและสาธารณูปโภค",
+      "โอนให้บุคคล",
+      "สุขภาพ",
+      "อื่นๆ"
+    ];
+
+    const CATEGORY_COLORS = {
+      "อาหารและเครื่องดื่ม": "#10b981",
+      "เดินทาง": "#3b82f6",
+      "ช้อปปิ้ง": "#ec4899",
+      "บิลและสาธารณูปโภค": "#f59e0b",
+      "โอนให้บุคคล": "#8b5cf6",
+      "สุขภาพ": "#ef4444",
+      "อื่นๆ": "#64748b"
+    };
+
+    const SENDER_PALETTE = [
+      { bg: "bg-emerald-100", text: "text-emerald-800", hex: "#10b981" },
+      { bg: "bg-pink-100", text: "text-pink-800", hex: "#ec4899" },
+      { bg: "bg-blue-100", text: "text-blue-800", hex: "#3b82f6" },
+      { bg: "bg-amber-100", text: "text-amber-800", hex: "#f59e0b" }
+    ];
+
+    const DEFAULT_GAS_URL = "https://script.google.com/macros/s/AKfycby2auTQrXBypR2io-YPkHvWhYXmKNkrNmsI3iF9Da8NAo_-urfK00SAySYBB4GOyx6z/exec";
+
+    const DEMO_DATA = [
+      { date: "2026-12-12", time: "12:15", bank: "KBank", recipient: "ร้านกะเพราถาด", amount: 145, category: "อาหารและเครื่องดื่ม", note: "ข้าวเที่ยง", sender: "ปาล์ม" },
+      { date: "2026-12-12", time: "09:30", bank: "SCB", recipient: "Café Amazon", amount: 75, category: "อาหารและเครื่องดื่ม", note: "อเมริกาโน่เย็น", sender: "แฟน" },
+      { date: "2026-12-11", time: "19:45", bank: "KBank", recipient: "Grab", amount: 168, category: "เดินทาง", note: "กลับบ้าน", sender: "แฟน" },
+      { date: "2026-12-11", time: "18:20", bank: "TrueMoney", recipient: "7-Eleven", amount: 214.50, category: "อาหารและเครื่องดื่ม", note: "ของใช้ + น้ำดื่ม", sender: "ปาล์ม" },
+      { date: "2026-12-10", time: "20:10", bank: "SCB", recipient: "ShopeePay", amount: 590, category: "ช้อปปิ้ง", note: "เคสมือถือ", sender: "แฟน" },
+      { date: "2026-12-10", time: "10:05", bank: "Krungthai", recipient: "การไฟฟ้านครหลวง", amount: 1420.75, category: "บิลและสาธารณูปโภค", note: "ค่าไฟเดือน ธ.ค.", sender: "ปาล์ม" },
+      { date: "2026-12-09", time: "15:40", bank: "Bangkok Bank", recipient: "คุณแม่", amount: 2000, category: "โอนให้บุคคล", note: "ค่ากับข้าว", sender: "ปาล์ม" },
+      { date: "2026-12-08", time: "13:10", bank: "KBank", recipient: "Boots", amount: 340, category: "สุขภาพ", note: "วิตามินซี", sender: "แฟน" },
+      { date: "2026-12-07", time: "19:00", bank: "SCB", recipient: "Shabu Indy", amount: 798, category: "อาหารและเครื่องดื่ม", note: "กินข้าวเย็นด้วยกัน", sender: "ปาล์ม" },
+      { date: "2026-12-06", time: "11:20", bank: "KBank", recipient: "PTT Station", amount: 900, category: "เดินทาง", note: "เติมน้ำมัน", sender: "ปาล์ม" },
+      { date: "2026-11-28", time: "14:00", bank: "SCB", recipient: "AIS", amount: 699, category: "บิลและสาธารณูปโภค", note: "ค่าเน็ตมือถือ", sender: "แฟน" }
+    ];
+
+    let rawData = [];
+    let filteredData = [];
+    let selectedSender = "ALL";
+    let dailyChartInstance = null;
+    let categoryChartInstance = null;
+
+    function formatTHB(num) {
+      return "฿" + Number(num || 0).toLocaleString("th-TH", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+
+    function getSenderColor(sender, allSenders) {
+      const idx = allSenders.indexOf(sender);
+      return SENDER_PALETTE[(idx >= 0 ? idx : 0) % SENDER_PALETTE.length];
+    }
+
+    function init() {
+      const savedUrl = localStorage.getItem("slip_gas_url");
+      const savedKey = localStorage.getItem("slip_dashboard_key");
+      document.getElementById("gasUrlInput").value = savedUrl || DEFAULT_GAS_URL;
+      document.getElementById("dashboardKeyInput").value = savedKey || "";
+
+      if (savedUrl) {
+        fetchSheetData();
+      } else {
+        loadDemoMode(false);
+      }
+    }
+
+    function loadDemoMode(closeModal = true) {
+      rawData = DEMO_DATA.map((item, idx) => ({ ...item, _id: idx }));
+      document.getElementById("connectionStatusText").textContent = "โหมดข้อมูลตัวอย่าง (Demo) — กด 'เชื่อมต่อ Sheet' เพื่อดึงข้อมูลจริง";
+      document.getElementById("refreshBtn").classList.add("hidden");
+      if (closeModal) closeConnectModal();
+      populateFilterOptions();
+      applyFilters();
+    }
+
+    async function fetchSheetData() {
+      const url = localStorage.getItem("slip_gas_url");
+      const key = localStorage.getItem("slip_dashboard_key") || "";
+      if (!url) {
+        openConnectModal();
+        return;
+      }
+
+      const icon = document.getElementById("refreshIcon");
+      icon.classList.add("animate-spin");
+      hideAlert();
+
+      try {
+        const endpoint = `${url}${url.includes("?") ? "&" : "?"}key=${encodeURIComponent(key)}`;
+        const res = await fetch(endpoint);
+        const json = await res.json();
+
+        if (json.error) {
+          throw new Error(json.error);
+        }
+        if (!Array.isArray(json.data)) {
+          throw new Error("รูปแบบข้อมูลจาก Apps Script ไม่ถูกต้อง");
+        }
+
+        rawData = json.data.map((item, idx) => ({
+          ...item,
+          sender: item.sender || "ไม่ระบุผู้ส่ง",
+          category: item.category || "อื่นๆ",
+          amount: Number(item.amount) || 0,
+          _id: idx
+        }));
+
+        const now = new Date().toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" });
+        document.getElementById("connectionStatusText").textContent = `เชื่อมต่อ Google Sheets แล้ว • อัปเดตล่าสุด ${now}`;
+        document.getElementById("refreshBtn").classList.remove("hidden");
+
+        populateFilterOptions();
+        applyFilters();
+      } catch (err) {
+        showAlert(`ดึงข้อมูลไม่สำเร็จ: ${err.message}`, "error");
+      } finally {
+        icon.classList.remove("animate-spin");
+      }
+    }
+
+    function populateFilterOptions() {
+      // Months
+      const monthSelect = document.getElementById("monthFilter");
+      const prevMonth = monthSelect.value;
+      const months = [...new Set(rawData.map(r => (r.date || "").slice(0, 7)).filter(m => /^\d{4}-\d{2}$/.test(m)))].sort().reverse();
+
+      monthSelect.innerHTML = `<option value="ALL">ทุกเดือน</option>` +
+        months.map(m => `<option value="${m}">${formatMonthTH(m)}</option>`).join("");
+      if (months.includes(prevMonth)) monthSelect.value = prevMonth;
+
+      // Categories
+      const catSelect = document.getElementById("categoryFilter");
+      const prevCat = catSelect.value;
+      const allCats = [...new Set([...CATEGORIES, ...rawData.map(r => r.category).filter(Boolean)])];
+      catSelect.innerHTML = `<option value="ALL">ทุกหมวดหมู่</option>` +
+        allCats.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join("");
+      if (allCats.includes(prevCat)) catSelect.value = prevCat;
+
+      renderSenderPills();
+    }
+
+    function formatMonthTH(ym) {
+      const [y, m] = ym.split("-");
+      const thaiMonths = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."];
+      const idx = parseInt(m, 10) - 1;
+      return `${thaiMonths[idx] || m} ${parseInt(y, 10) + 543}`;
+    }
+
+    function renderSenderPills() {
+      const senders = [...new Set(rawData.map(r => r.sender || "ไม่ระบุผู้ส่ง"))];
+      if (!senders.includes(selectedSender) && selectedSender !== "ALL") {
+        selectedSender = "ALL";
+      }
+
+      const container = document.getElementById("senderPills");
+      const pills = [
+        { key: "ALL", label: "ทั้งหมด" },
+        ...senders.map(s => ({ key: s, label: s }))
+      ];
+
+      container.innerHTML = pills.map(p => {
+        const active = selectedSender === p.key;
+        const cls = active
+          ? "bg-slate-900 text-white shadow-sm"
+          : "bg-slate-100 text-slate-600 hover:bg-slate-200";
+        return `<button onclick="selectSender('${escapeJs(p.key)}')" class="px-3.5 py-1.5 rounded-full text-xs sm:text-sm font-medium transition ${cls}">${escapeHtml(p.label)}</button>`;
+      }).join("");
+    }
+
+    function selectSender(sender) {
+      selectedSender = sender;
+      renderSenderPills();
+      applyFilters();
+    }
+
+    function applyFilters() {
+      const month = document.getElementById("monthFilter").value;
+      const category = document.getElementById("categoryFilter").value;
+      const q = document.getElementById("searchInput").value.trim().toLowerCase();
+
+      filteredData = rawData.filter(r => {
+        if (selectedSender !== "ALL" && r.sender !== selectedSender) return false;
+        if (month !== "ALL" && !(r.date || "").startsWith(month)) return false;
+        if (category !== "ALL" && r.category !== category) return false;
+        if (q) {
+          const hay = `${r.recipient} ${r.bank} ${r.category} ${r.note} ${r.sender}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      // Sort newest first
+      filteredData.sort((a, b) => {
+        const da = `${a.date || ""} ${a.time || ""}`;
+        const db = `${b.date || ""} ${b.time || ""}`;
+        return db.localeCompare(da);
+      });
+
+      updateKPIs(month);
+      updateDailyChart();
+      updateCategoryChart();
+      renderTable();
+    }
+
+    function updateKPIs(month) {
+      const total = filteredData.reduce((s, r) => s + r.amount, 0);
+      const count = filteredData.length;
+      const avg = count > 0 ? total / count : 0;
+
+      document.getElementById("kpiTotal").textContent = formatTHB(total);
+      document.getElementById("kpiPeriodLabel").textContent =
+        (month === "ALL" ? "ทุกเดือน" : formatMonthTH(month)) +
+        (selectedSender === "ALL" ? " • ทุกคน" : ` • ${selectedSender}`);
+      document.getElementById("kpiCount").textContent = count.toLocaleString("th-TH");
+      document.getElementById("kpiAvg").textContent = `เฉลี่ย ${formatTHB(avg)} / รายการ`;
+
+      // Top category
+      const catMap = {};
+      filteredData.forEach(r => {
+        catMap[r.category] = (catMap[r.category] || 0) + r.amount;
+      });
+      const topCat = Object.entries(catMap).sort((a, b) => b[1] - a[1])[0];
+      document.getElementById("kpiTopCategory").textContent = topCat ? topCat[0] : "-";
+      document.getElementById("kpiTopCategoryAmt").textContent = topCat ? formatTHB(topCat[1]) : "฿0.00";
+
+      // Sender split (based on month/category/search, ignoring selectedSender so comparison stays visible when ALL, or showing current)
+      const allSenders = [...new Set(rawData.map(r => r.sender || "ไม่ระบุผู้ส่ง"))];
+      const senderTotals = {};
+      filteredData.forEach(r => {
+        senderTotals[r.sender] = (senderTotals[r.sender] || 0) + r.amount;
+      });
+
+      const barEl = document.getElementById("senderSplitBar");
+      const legendEl = document.getElementById("senderSplitLegend");
+
+      if (total <= 0) {
+        barEl.innerHTML = "";
+        legendEl.innerHTML = `<span class="text-slate-400">ยังไม่มีข้อมูล</span>`;
+        return;
+      }
+
+      const entries = Object.entries(senderTotals).sort((a, b) => b[1] - a[1]);
+      barEl.innerHTML = entries.map(([s, amt]) => {
+        const pct = (amt / total) * 100;
+        const col = getSenderColor(s, allSenders).hex;
+        return `<div style="width:${pct.toFixed(2)}%; background-color:${col}" title="${escapeHtml(s)}: ${formatTHB(amt)}"></div>`;
+      }).join("");
+
+      legendEl.innerHTML = entries.map(([s, amt]) => {
+        const pct = ((amt / total) * 100).toFixed(0);
+        const col = getSenderColor(s, allSenders).hex;
+        return `
+          <div class="flex items-center justify-between">
+            <span class="flex items-center gap-1.5 truncate">
+              <span class="w-2 h-2 rounded-full shrink-0" style="background-color:${col}"></span>
+              <span class="truncate">${escapeHtml(s)}</span>
+            </span>
+            <span class="font-medium tabular-nums shrink-0">${formatTHB(amt)} (${pct}%)</span>
+          </div>`;
+      }).join("");
+    }
+
+    function updateDailyChart() {
+      const ctx = document.getElementById("dailyChart").getContext("2d");
+      if (dailyChartInstance) dailyChartInstance.destroy();
+
+      const dates = [...new Set(filteredData.map(r => r.date).filter(Boolean))].sort();
+      const allSenders = [...new Set(rawData.map(r => r.sender || "ไม่ระบุผู้ส่ง"))];
+      const activeSenders = selectedSender === "ALL" ? allSenders : [selectedSender];
+
+      const datasets = activeSenders.map(sender => {
+        const col = getSenderColor(sender, allSenders).hex;
+        return {
+          label: sender,
+          data: dates.map(d =>
+            filteredData
+              .filter(r => r.date === d && r.sender === sender)
+              .reduce((s, r) => s + r.amount, 0)
+          ),
+          backgroundColor: col,
+          borderRadius: 6,
+          maxBarThickness: 36
+        };
+      });
+
+      const isDark = document.documentElement.classList.contains("dark");
+      const textColor = isDark ? "#94a3b8" : "#64748b";
+      const gridColor = isDark ? "rgba(148, 163, 184, 0.12)" : "rgba(148, 163, 184, 0.2)";
+
+      dailyChartInstance = new Chart(ctx, {
+        type: "bar",
+        data: { labels: dates, datasets },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: {
+            legend: {
+              display: activeSenders.length > 1,
+              position: "top",
+              labels: { color: textColor }
+            },
+            tooltip: {
+              callbacks: {
+                label: (c) => `${c.dataset.label}: ${formatTHB(c.parsed.y)}`
+              }
+            }
+          },
+          scales: {
+            x: {
+              stacked: true,
+              grid: { display: false },
+              ticks: { color: textColor }
+            },
+            y: {
+              stacked: true,
+              beginAtZero: true,
+              grid: { color: gridColor },
+              ticks: { color: textColor, callback: v => "฿" + v.toLocaleString("th-TH") }
+            }
+          }
+        }
+      });
+    }
+
+    function updateCategoryChart() {
+      const ctx = document.getElementById("categoryChart").getContext("2d");
+      if (categoryChartInstance) categoryChartInstance.destroy();
+
+      const catMap = {};
+      filteredData.forEach(r => {
+        catMap[r.category] = (catMap[r.category] || 0) + r.amount;
+      });
+      const entries = Object.entries(catMap).sort((a, b) => b[1] - a[1]);
+      const total = entries.reduce((s, [, v]) => s + v, 0);
+      const isDark = document.documentElement.classList.contains("dark");
+
+      categoryChartInstance = new Chart(ctx, {
+        type: "doughnut",
+        data: {
+          labels: entries.map(([k]) => k),
+          datasets: [{
+            data: entries.map(([, v]) => v),
+            backgroundColor: entries.map(([k]) => CATEGORY_COLORS[k] || "#94a3b8"),
+            borderWidth: 2,
+            borderColor: isDark ? "#0f172a" : "#ffffff"
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          cutout: "65%",
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              callbacks: {
+                label: (c) => `${c.label}: ${formatTHB(c.parsed)}`
+              }
+            }
+          }
+        }
+      });
+
+      const breakdownEl = document.getElementById("categoryBreakdown");
+      breakdownEl.innerHTML = entries.map(([cat, amt]) => {
+        const pct = total > 0 ? ((amt / total) * 100).toFixed(1) : 0;
+        const col = CATEGORY_COLORS[cat] || "#94a3b8";
+        return `
+          <div class="flex items-center justify-between py-0.5">
+            <span class="flex items-center gap-2 truncate">
+              <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background-color:${col}"></span>
+              <span class="truncate text-slate-700">${escapeHtml(cat)}</span>
+            </span>
+            <span class="tabular-nums font-medium text-slate-900 shrink-0">${formatTHB(amt)} <span class="text-slate-400">(${pct}%)</span></span>
+          </div>`;
+      }).join("");
+    }
+
+    function renderTable() {
+      const tbody = document.getElementById("txTableBody");
+      const emptyEl = document.getElementById("emptyState");
+      document.getElementById("tableCount").textContent = filteredData.length;
+
+      if (filteredData.length === 0) {
+        tbody.innerHTML = "";
+        emptyEl.classList.remove("hidden");
+        return;
+      }
+
+      emptyEl.classList.add("hidden");
+      const allSenders = [...new Set(rawData.map(r => r.sender || "ไม่ระบุผู้ส่ง"))];
+
+      tbody.innerHTML = filteredData.map(r => {
+        const sCol = getSenderColor(r.sender, allSenders);
+        const catCol = CATEGORY_COLORS[r.category] || "#64748b";
+        return `
+          <tr class="hover:bg-slate-50/80 transition">
+            <td class="py-3 px-4 whitespace-nowrap">
+              <div class="font-medium text-slate-900 tabular-nums">${escapeHtml(r.date || "-")}</div>
+              <div class="text-xs text-slate-400 tabular-nums">${escapeHtml(r.time || "")}</div>
+            </td>
+            <td class="py-3 px-4 whitespace-nowrap">
+              <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${sCol.bg} ${sCol.text}">
+                ${escapeHtml(r.sender)}
+              </span>
+            </td>
+            <td class="py-3 px-4 font-medium text-slate-900">${escapeHtml(r.recipient || "-")}</td>
+            <td class="py-3 px-4 text-slate-600 whitespace-nowrap">${escapeHtml(r.bank || "-")}</td>
+            <td class="py-3 px-4 whitespace-nowrap">
+              <select onchange="updateRowCategory(${r._id}, this.value)" class="text-xs font-medium rounded-full px-2.5 py-1 border border-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500" style="border-left: 4px solid ${catCol}">
+                ${CATEGORIES.map(c => `<option value="${escapeHtml(c)}" ${c === r.category ? "selected" : ""}>${escapeHtml(c)}</option>`).join("")}
+              </select>
+            </td>
+            <td class="py-3 px-4 text-slate-500 max-w-xs truncate" title="${escapeHtml(r.note || "")}">${escapeHtml(r.note || "-")}</td>
+            <td class="py-3 px-4 text-right font-semibold text-slate-900 tabular-nums whitespace-nowrap">${formatTHB(r.amount)}</td>
+            <td class="py-3 px-4 text-center whitespace-nowrap">
+              <div class="inline-flex items-center gap-1">
+                <button onclick="openEditModal(${r._id})" class="text-slate-400 hover:text-emerald-600 p-1 rounded transition" title="แก้ไขรายการ">
+                  <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+                  </svg>
+                </button>
+                <button onclick="deleteRow(${r._id})" class="text-slate-400 hover:text-rose-600 p-1 rounded transition" title="ลบรายการนี้">
+                  <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                  </svg>
+                </button>
+              </div>
+            </td>
+          </tr>`;
+      }).join("");
+    }
+
+    function isConnectedToSheet() {
+      return Boolean(localStorage.getItem("slip_gas_url"));
+    }
+
+    async function syncToSheet(payload) {
+      const url = localStorage.getItem("slip_gas_url");
+      const key = localStorage.getItem("slip_dashboard_key") || "";
+      if (!url) return { ok: true, demo: true };
+
+      // ใช้ text/plain เพื่อเลี่ยง CORS preflight (OPTIONS) บน Google Apps Script
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify({ ...payload, key })
+      });
+      const json = await res.json();
+      if (json.error) throw new Error(json.error);
+      return json;
+    }
+
+    async function updateRowCategory(id, newCat) {
+      const item = rawData.find(r => r._id === id);
+      if (!item) return;
+      const oldCat = item.category;
+      item.category = newCat;
+      applyFilters();
+
+      if (isConnectedToSheet() && item.row) {
+        try {
+          await syncToSheet({
+            action: "update_expense",
+            row: item.row,
+            data: {
+              date: item.date,
+              time: item.time,
+              bank: item.bank,
+              recipient: item.recipient,
+              amount: item.amount,
+              category: newCat,
+              note: item.note,
+              sender: item.sender
+            }
+          });
+          showAlert("อัปเดตหมวดหมู่ลง Google Sheets เรียบร้อยแล้ว", "info");
+        } catch (err) {
+          item.category = oldCat;
+          applyFilters();
+          showAlert(`อัปเดตไม่สำเร็จ: ${err.message}`, "error");
+        }
+      }
+    }
+
+    function openEditModal(id) {
+      const item = rawData.find(r => r._id === id);
+      if (!item) return;
+
+      document.getElementById("editId").value = item._id;
+      document.getElementById("editDate").value = item.date || "";
+      document.getElementById("editTime").value = item.time || "";
+      document.getElementById("editSender").value = item.sender || "";
+      document.getElementById("editBank").value = item.bank || "";
+      document.getElementById("editRecipient").value = item.recipient || "";
+      document.getElementById("editAmount").value = item.amount ?? 0;
+      document.getElementById("editNote").value = item.note || "";
+
+      const catSelect = document.getElementById("editCategory");
+      catSelect.innerHTML = CATEGORIES.map(c =>
+        `<option value="${escapeHtml(c)}" ${c === item.category ? "selected" : ""}>${escapeHtml(c)}</option>`
+      ).join("");
+
+      document.getElementById("editModal").classList.remove("hidden");
+    }
+
+    function closeEditModal() {
+      document.getElementById("editModal").classList.add("hidden");
+    }
+
+    async function saveEdit() {
+      const id = Number(document.getElementById("editId").value);
+      const item = rawData.find(r => r._id === id);
+      if (!item) return;
+
+      const updated = {
+        date: document.getElementById("editDate").value.trim(),
+        time: document.getElementById("editTime").value.trim(),
+        sender: document.getElementById("editSender").value.trim(),
+        bank: document.getElementById("editBank").value.trim(),
+        recipient: document.getElementById("editRecipient").value.trim(),
+        amount: Number(document.getElementById("editAmount").value) || 0,
+        category: document.getElementById("editCategory").value,
+        note: document.getElementById("editNote").value.trim()
+      };
+
+      const btn = document.getElementById("saveEditBtn");
+      btn.disabled = true;
+      btn.textContent = "กำลังบันทึก...";
+
+      try {
+        if (isConnectedToSheet() && item.row) {
+          await syncToSheet({
+            action: "update_expense",
+            row: item.row,
+            data: updated
+          });
+        }
+        Object.assign(item, updated);
+        closeEditModal();
+        populateFilterOptions();
+        applyFilters();
+        if (isConnectedToSheet()) {
+          showAlert("บันทึกการแก้ไขลง Google Sheets เรียบร้อยแล้ว", "info");
+        }
+      } catch (err) {
+        showAlert(`บันทึกไม่สำเร็จ: ${err.message}`, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "บันทึกการแก้ไข";
+      }
+    }
+
+    async function deleteRow(id) {
+      const item = rawData.find(r => r._id === id);
+      if (!item) return;
+      if (!confirm(`ต้องการลบรายการ "${item.recipient}" (${formatTHB(item.amount)}) ใช่หรือไม่?`)) {
+        return;
+      }
+
+      if (isConnectedToSheet() && item.row) {
+        try {
+          await syncToSheet({
+            action: "delete_expense",
+            row: item.row
+          });
+          showAlert("ลบรายการออกจาก Google Sheets เรียบร้อยแล้ว", "info");
+          await fetchSheetData();
+        } catch (err) {
+          showAlert(`ลบรายการไม่สำเร็จ: ${err.message}`, "error");
+        }
+      } else {
+        rawData = rawData.filter(r => r._id !== id);
+        applyFilters();
+      }
+    }
+
+    function exportCSV() {
+      if (filteredData.length === 0) {
+        showAlert("ไม่มีข้อมูลสำหรับ Export", "error");
+        return;
+      }
+      const headers = ["วันที่", "เวลา", "ผู้ส่ง", "ธนาคาร", "ผู้รับ/ร้านค้า", "ยอดเงิน", "หมวดหมู่", "หมายเหตุ"];
+      const csvRows = [
+        headers.join(","),
+        ...filteredData.map(r => [
+          r.date,
+          r.time,
+          r.sender,
+          r.bank,
+          r.recipient,
+          r.amount,
+          r.category,
+          r.note
+        ].map(v => `"${String(v ?? "").replace(/"/g, '""')}"`).join(","))
+      ];
+
+      // Add UTF-8 BOM so Thai renders cleanly in Excel
+      const blob = new Blob(["\uFEFF" + csvRows.join("\n")], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const month = document.getElementById("monthFilter").value;
+      a.href = url;
+      a.download = `expenses_${month === "ALL" ? "all" : month}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    function openConnectModal() {
+      document.getElementById("connectModal").classList.remove("hidden");
+    }
+
+    function closeConnectModal() {
+      document.getElementById("connectModal").classList.add("hidden");
+    }
+
+    function saveAndConnect() {
+      const url = document.getElementById("gasUrlInput").value.trim();
+      const key = document.getElementById("dashboardKeyInput").value.trim();
+      if (!url) {
+        showAlert("กรุณากรอก Web App URL ของ Apps Script", "error");
+        return;
+      }
+      localStorage.setItem("slip_gas_url", url);
+      localStorage.setItem("slip_dashboard_key", key);
+      closeConnectModal();
+      fetchSheetData();
+    }
+
+    function showAlert(msg, type = "info") {
+      const banner = document.getElementById("alertBanner");
+      const msgEl = document.getElementById("alertMessage");
+      banner.className = "rounded-xl p-4 border text-sm flex items-center justify-between gap-3 " +
+        (type === "error"
+          ? "bg-rose-50 border-rose-200 text-rose-800"
+          : "bg-emerald-50 border-emerald-200 text-emerald-800");
+      msgEl.textContent = msg;
+      banner.classList.remove("hidden");
+    }
+
+    function hideAlert() {
+      document.getElementById("alertBanner").classList.add("hidden");
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function escapeJs(str) {
+      return String(str ?? "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+    }
+
+    function initTheme() {
+      const saved = localStorage.getItem("slip_theme");
+      const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      const isDark = saved ? saved === "dark" : prefersDark;
+      document.documentElement.classList.toggle("dark", isDark);
+      updateThemeIcons(isDark);
+    }
+
+    function updateThemeIcons(isDark) {
+      document.getElementById("sunIcon").classList.toggle("hidden", !isDark);
+      document.getElementById("moonIcon").classList.toggle("hidden", isDark);
+    }
+
+    function toggleDarkMode() {
+      const isDark = document.documentElement.classList.toggle("dark");
+      localStorage.setItem("slip_theme", isDark ? "dark" : "light");
+      updateThemeIcons(isDark);
+      updateDailyChart();
+      updateCategoryChart();
+    }
+
+    initTheme();
+    init();
+  </script>
+</body>
+</html>
