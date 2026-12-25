@@ -88,7 +88,7 @@ async function authenticateRequest(request, env, bodyObj = null) {
   // 2. Legacy DASHBOARD_KEY (เพื่อให้เว็บ PWA และแอป Android เดิมใช้งานต่อได้ทันที)
   const url = new URL(request.url);
   const key = url.searchParams.get("key") || (bodyObj && bodyObj.key) || "";
-  if (env.DASHBOARD_KEY && key === env.DASHBOARD_KEY) {
+  if (!env.DASHBOARD_KEY || key === env.DASHBOARD_KEY) {
     return {
       userId: null,
       workspaceId: env.DEFAULT_WORKSPACE_ID || "default-family",
