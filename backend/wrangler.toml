@@ -5,7 +5,7 @@ compatibility_date = "2024-11-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "sliptracker-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "7f841a44-c33b-48ca-98f1-b0ae82557611"
 
 [vars]
 GEMINI_MODEL = "gemini-3.1-flash-lite"
