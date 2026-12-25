@@ -1,0 +1,12 @@
+name = "sliptracker-api"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "sliptracker-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+[vars]
+GEMINI_MODEL = "gemini-3.1-flash-lite"
+DEFAULT_WORKSPACE_ID = "default-family"
